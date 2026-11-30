@@ -1,170 +1,118 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { deflateSync, inflateSync } from 'node:zlib';
+const fs = require('node:fs');
+const path = require('node:path');
+const zlib = require('node:zlib');
 
-type Color = readonly [number, number, number];
-type Glyph = [offset: number, left: number, top: number, width: number, height: number, advance: number];
-type Face = 'title' | 'date' | 'lead' | 'number' | 'label' | 'headline' | 'body';
-
-const atlas = JSON.parse(readFileSync(new URL('./type-atlas.json', import.meta.url), 'utf8')) as
-  Record<Face, { glyphs: Record<string, Glyph>; pixels: string }>;
-const masks = Object.fromEntries(
-  Object.entries(atlas).map(([face, data]) => [face, inflateSync(Buffer.from(data.pixels, 'base64'))]),
-) as Record<Face, Buffer>;
-
-const size = 1024;
-const stride = 1 + 3 * size;
-const raster = Buffer.alloc(size * stride);
-const paper = [249, 246, 239] as const;
-const ink = [22, 40, 52] as const;
-const blue = [26, 56, 71] as const;
-const teal = [0, 94, 84] as const;
-const rule = [191, 194, 184] as const;
-const mint = [166, 230, 208] as const;
-const light = [234, 246, 241] as const;
-const cream = [255, 250, 240] as const;
-
-function rectangle(x: number, y: number, width: number, height: number, color: Color) {
-  for (let row = y; row < y + height; row++) {
-    const start = row * stride + 1 + 3 * x;
-    raster.fill(Buffer.from(color), start, start + 3 * width);
+const W = 1024, H = 1024, stride = W * 3 + 1;
+const canvas = Buffer.alloc(stride * H);
+const colors = {
+  paper: [249, 246, 239], ink: [22, 40, 52], blue: [26, 56, 71],
+  teal: [0, 94, 84], grey: [191, 194, 184], mint: [166, 230, 208],
+  pale: [234, 246, 241], cream: [255, 250, 240]
+};
+const atlas = JSON.parse(fs.readFileSync(path.join(__dirname, 'type-atlas.json'), 'utf8'));
+for (const face of Object.values(atlas)) {
+  face.mask = zlib.inflateSync(Buffer.from(face.pixels, 'base64'));
+}
+function rect(x, y, width, height, color) {
+  for (let yy = y; yy < y + height; yy++) {
+    for (let xx = x; xx < x + width; xx++) {
+      const p = yy * stride + 1 + xx * 3;
+      canvas[p] = color[0]; canvas[p + 1] = color[1]; canvas[p + 2] = color[2];
+    }
   }
 }
-
-function glyphFor(face: Face, char: string) {
-  const glyph = atlas[face].glyphs[char];
-  if (!glyph) throw new Error(`Unsupported glyph: ${char}`);
-  return glyph;
+function textWidth(text, faceName) {
+  const face = atlas[faceName];
+  let advance = 0;
+  for (const char of text) {
+    const glyph = face.glyphs[char];
+    if (!glyph) throw new Error(`Missing glyph ${JSON.stringify(char)} in ${faceName}`);
+    advance += glyph[5];
+  }
+  return advance / 64;
 }
-
-function textWidth(face: Face, value: string) {
-  return [...value].reduce((width, char) => width + glyphFor(face, char)[5], 0) / 64;
-}
-
-function drawText(face: Face, value: string, x: number, baseline: number, color: Color, width: number) {
-  if (textWidth(face, value) > width) throw new Error(`Text does not fit: ${value}`);
-  let pen = 64 * x;
-  for (const char of value) {
-    const [offset, left, top, glyphWidth, height, advance] = glyphFor(face, char);
-    const glyphX = Math.round(pen / 64) + left;
-    for (let y = 0; y < height; y++) {
-      for (let x = 0; x < glyphWidth; x++) {
-        const alpha = masks[face][offset + y * glyphWidth + x];
-        const pixel = (baseline + top + y) * stride + 1 + 3 * (glyphX + x);
-        for (let channel = 0; channel < 3; channel++) {
-          raster[pixel + channel] = Math.round((color[channel] * alpha + raster[pixel + channel] * (255 - alpha)) / 255);
+function drawText(text, faceName, x, baseline, color, maxWidth, rightAligned = false) {
+  const face = atlas[faceName];
+  const width = textWidth(text, faceName);
+  if (width > maxWidth) throw new Error(`Text exceeds allowed width: ${text}`);
+  let pen = rightAligned ? x - width : x;
+  for (const char of text) {
+    const [offset, left, top, gw, gh, advance] = face.glyphs[char];
+    const gx = Math.round(pen + left), gy = baseline - top;
+    for (let y = 0; y < gh; y++) {
+      for (let x = 0; x < gw; x++) {
+        const alpha = face.mask[offset + y * gw + x];
+        if (!alpha) continue;
+        const px = gx + x, py = gy + y;
+        if (px < 0 || px >= W || py < 0 || py >= H) continue;
+        const p = py * stride + 1 + px * 3;
+        for (let c = 0; c < 3; c++) {
+          canvas[p + c] = Math.round((color[c] * alpha + canvas[p + c] * (255 - alpha)) / 255);
         }
       }
     }
-    pen += advance;
+    pen += advance / 64;
   }
 }
-
-rectangle(0, 0, size, size, paper);
-rectangle(32, 24, 960, 5, teal);
-drawText('title', 'World News', 32, 91, ink, 480);
-const date = 'Sunday 29 November 2026';
-drawText('date', date, Math.floor(992 - textWidth('date', date)), 87, teal, 500);
-
-rectangle(32, 114, 960, 236, blue);
-drawText('label', 'SPAIN  /  GENERAL ELECTION', 55, 151, mint, 640);
-drawText('lead', 'Feijóo’s PP wins', 54, 211, cream, 630);
-drawText('body', 'Pedro Sánchez concedes defeat.', 55, 254, cream, 620);
-drawText('body', 'The PP needs Vox for a majority.', 55, 288, cream, 620);
-drawText('body', 'Right bloc includes 2 Navarre allies.', 55, 322, cream, 620);
-
-rectangle(692, 136, 277, 192, light);
-drawText('number', '186 / 350', 710, 210, blue, 244);
-drawText('label', 'BLOC SEATS', 712, 248, teal, 235);
-rectangle(712, 266, 237, 14, rule);
-rectangle(712, 266, Math.round(237 * 186 / 350), 14, teal);
-rectangle(712 + Math.round(237 * 176 / 350), 263, 2, 20, ink);
-drawText('label', '176 FOR MAJORITY', 712, 309, blue, 235);
-
+rect(0, 0, W, H, colors.paper);
+rect(32, 24, 960, 5, colors.teal);
+drawText('World News', 'title', 32, 91, colors.ink, 480);
+drawText('Sunday 29 November 2026', 'date', 992, 87, colors.teal, 500, true);
+rect(32, 114, 960, 236, colors.blue);
+drawText('SPAIN / GENERAL ELECTION', 'label', 55, 151, colors.mint, 640);
+drawText("Feijóo's PP wins", 'lead', 54, 211, colors.cream, 630);
+['Pedro Sánchez concedes defeat.', 'The PP needs Vox for a majority.', 'Right bloc includes 2 Navarre allies.']
+  .forEach((line, i) => drawText(line, 'body', 55, 254 + i * 34, colors.cream, 630));
+rect(692, 136, 277, 192, colors.pale);
+drawText('186 / 350', 'number', 710, 210, colors.blue, 244);
+drawText('BLOC SEATS', 'label', 712, 248, colors.teal, 235);
+rect(712, 266, 237, 14, colors.grey);
+rect(712, 266, Math.round(237 * 186 / 350), 14, colors.teal);
+rect(712 + Math.round(237 * 176 / 350), 263, 2, 20, colors.ink);
+drawText('176 FOR MAJORITY', 'label', 712, 309, colors.blue, 235);
 const stories = [
-  {
-    label: 'UKRAINE  /  WAR',
-    headline: 'Kyiv offers a truce',
-    lines: ['Zelenskyy would freeze the front', 'for peace talks in year 5 of', 'Russia’s full-scale invasion.'],
-  },
-  {
-    label: 'HORMUZ  /  SHIPPING',
-    headline: 'Iran claims 3rd mine hit',
-    lines: ['IRGC says a third oil tanker', 'hit a mine and caught fire', 'near Ghanam Island.'],
-  },
-  {
-    label: 'ISRAEL  /  POLITICS',
-    headline: 'Unity talks stall',
-    lines: ['Netanyahu and rival Eisenkot', 'met. Eisenkot has until Dec 6', 'to form a government.'],
-  },
-  {
-    label: 'OPEC+  /  ENERGY',
-    headline: 'Oil quotas unresolved',
-    lines: ['Iraq stalled a capacity review.', 'The group put off setting', '2027 output targets.'],
-  },
-  {
-    label: 'SWITZERLAND  /  REFERENDUM',
-    headline: 'Swiss ease arms rules',
-    lines: ['54.3% voted yes. The change', 'eases arms exports to 36', 'partner countries.'],
-  },
-  {
-    label: 'ECUADOR  /  WEATHER',
-    headline: 'Floods disrupt voting',
-    lines: ['El Niño rains hit local elections.', 'At least 10 road sections shut,', 'including Quito’s coastal link.'],
-  },
-  {
-    label: 'UNITED STATES  /  TECHNOLOGY',
-    headline: 'SpaceX denies report',
-    lines: ['SpaceX disputes a report that', 'Iran used Starlink in 2026', 'attacks against U.S. forces.'],
-  },
-  {
-    label: 'QATAR  /  FORMULA 1',
-    headline: 'Antonelli wins Qatar GP',
-    lines: ['Kimi Antonelli beat Mercedes', 'teammate George Russell by', '31.476 seconds in Lusail.'],
-  },
+  ['UKRAINE / WAR', 'Kyiv offers a truce', 'Zelenskyy would freeze the front', 'for peace talks in year 5 of', "Russia's full-scale invasion."],
+  ['HORMUZ / SHIPPING', 'Iran claims 3rd mine hit', 'IRGC says a third oil tanker', 'hit a mine and caught fire', 'near Ghanam Island.'],
+  ['ISRAEL / POLITICS', 'Unity talks stall', 'Netanyahu and rival Eisenkot', 'met. Eisenkot has until Dec 6', 'to form a government.'],
+  ['OPEC+ / ENERGY', 'Oil quotas unresolved', 'Iraq stalled a capacity review.', 'The group put off setting', '2027 output targets.'],
+  ['SWITZERLAND / REFERENDUM', 'Swiss ease arms rules', '54.3% voted yes. The change', 'eases arms exports to 36', 'partner countries.'],
+  ['ECUADOR / WEATHER', 'Floods disrupt voting', 'El Niño rains hit local elections.', 'At least 10 road sections shut,', "including Quito's coastal link."],
+  ['UNITED STATES / TECHNOLOGY', 'SpaceX denies report', 'SpaceX disputes a report that', 'Iran used Starlink in 2026', 'attacks against U.S. forces.'],
+  ['QATAR / FORMULA 1', 'Antonelli wins Qatar GP', 'Kimi Antonelli beat Mercedes', 'teammate George Russell by', '31.476 seconds in Lusail.']
 ];
-
-for (const [index, story] of stories.entries()) {
-  const x = 32 + index % 2 * 492;
-  const y = 370 + Math.floor(index / 2) * 158;
-  rectangle(x, y, 468, 2, rule);
-  drawText('label', story.label, x, y + 28, teal, 468);
-  drawText('headline', story.headline, x, y + 68, ink, 468);
-  for (const [line, value] of story.lines.entries()) {
-    drawText('body', value, x, y + 97 + 27 * line, blue, 468);
-  }
-}
-rectangle(32, 1007, 960, 4, teal);
-
-const crcTable = Array.from({ length: 256 }, (_, byte) => {
-  let crc = byte;
-  for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
-  return crc >>> 0;
+stories.forEach((story, i) => {
+  const x = i % 2 ? 524 : 32, y = 370 + Math.floor(i / 2) * 158;
+  rect(x, y, 468, 2, colors.grey);
+  drawText(story[0], 'label', x, y + 28, colors.teal, 468);
+  drawText(story[1], 'headline', x, y + 68, colors.ink, 468);
+  for (let j = 0; j < 3; j++) drawText(story[j + 2], 'body', x, y + 97 + j * 27, colors.blue, 468);
 });
+rect(32, 1007, 960, 4, colors.teal);
 
-function chunk(type: string, data: Buffer) {
-  const bytes = Buffer.alloc(data.length + 12);
-  bytes.writeUInt32BE(data.length);
-  bytes.write(type, 4, 'ascii');
-  data.copy(bytes, 8);
-  let crc = 0xffffffff;
-  for (const byte of bytes.subarray(4, bytes.length - 4)) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 255];
-  bytes.writeUInt32BE((crc ^ 0xffffffff) >>> 0, bytes.length - 4);
-  return bytes;
+const crcTable = new Uint32Array(256);
+for (let i = 0; i < 256; i++) {
+  let crc = i;
+  for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xEDB88320 : 0);
+  crcTable[i] = crc >>> 0;
 }
-
-const header = Buffer.alloc(13);
-header.writeUInt32BE(size, 0);
-header.writeUInt32BE(size, 4);
-header[8] = 8;
-header[9] = 2;
+function chunk(type, data) {
+  const name = Buffer.from(type, 'ascii');
+  const result = Buffer.alloc(12 + data.length);
+  result.writeUInt32BE(data.length, 0);
+  name.copy(result, 4); data.copy(result, 8);
+  let crc = 0xFFFFFFFF;
+  for (const byte of Buffer.concat([name, data])) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 255];
+  result.writeUInt32BE((crc ^ 0xFFFFFFFF) >>> 0, 8 + data.length);
+  return result;
+}
+const ihdr = Buffer.alloc(13);
+ihdr.writeUInt32BE(W, 0); ihdr.writeUInt32BE(H, 4);
+ihdr[8] = 8; ihdr[9] = 2;
 const png = Buffer.concat([
   Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-  chunk('IHDR', header),
-  chunk('IDAT', deflateSync(raster, { level: 9 })),
-  chunk('IEND', Buffer.alloc(0)),
+  chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(canvas, { level: 9 })), chunk('IEND', Buffer.alloc(0))
 ]);
-if (png.length > 1024 * 1024) throw new Error('Image exceeds 1 MiB');
-const directory = process.argv[2] ?? '/output';
-mkdirSync(directory, { recursive: true });
-writeFileSync(join(directory, 'entry.png'), png);
+if (png.length > 1048576) throw new Error(`PNG exceeds 1 MiB: ${png.length} bytes`);
+const outputDir = process.argv[2] || '/output';
+fs.mkdirSync(outputDir, { recursive: true });
+fs.writeFileSync(path.join(outputDir, 'entry.png'), png);
